@@ -5,8 +5,10 @@ server already running with --transport streamable-http, so non-MCP HTTP
 clients (curl, a browser, another service) don't need to speak the MCP
 session/SSE protocol directly.
 
-Currently wraps two tools:
+Currently wraps three tools:
 
+    GET /companies/search?q=                  -> search_companies, parsed into a
+                                                   name + LinkedIn URL list
     GET /companies/{name}/posts               -> get_company_posts, parsed into a post list
     GET /companies/{name}/employees?keywords=  -> get_company_employees, parsed into
                                                    demographics + an employee list
@@ -21,6 +23,7 @@ import argparse
 import re
 from contextlib import asynccontextmanager
 from typing import Any
+from urllib.parse import urljoin
 
 import uvicorn
 from mcp import ClientSession
@@ -98,6 +101,21 @@ def _parse_posts(raw_text: str) -> list[dict[str, Any]]:
             }
         )
     return posts
+
+
+def _parse_company_search(references: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """company-kind references -> deduped {name, url} list, url made absolute."""
+    seen: set[str] = set()
+    companies = []
+    for ref in references:
+        url = ref.get("url")
+        if ref.get("kind") != "company" or not url or url in seen:
+            continue
+        seen.add(url)
+        companies.append(
+            {"name": ref.get("text"), "url": urljoin("https://www.linkedin.com", url)}
+        )
+    return companies
 
 
 def _extract_counted_list(text: str, start: str, end: str) -> list[dict[str, Any]]:
@@ -189,6 +207,22 @@ async def _call_tool(
         return await session.call_tool(tool_name, arguments)
     except Exception as exc:
         return JSONResponse({"error": str(exc)}, status_code=502)
+
+
+async def _company_search(request: Request) -> JSONResponse:
+    session: ClientSession = request.app.state.mcp_session
+    query = request.query_params.get("q")
+    if not query:
+        return JSONResponse({"error": "missing required query param 'q'"}, status_code=400)
+
+    result = await _call_tool(session, "search_companies", {"keywords": query})
+    if isinstance(result, JSONResponse):
+        return result
+    if result.isError or result.structuredContent is None:
+        return _tool_result_to_response(result)
+
+    references = result.structuredContent.get("references", {}).get("search_results", [])
+    return JSONResponse({"companies": _parse_company_search(references)})
 
 
 async def _company_posts(request: Request) -> JSONResponse:
@@ -283,6 +317,7 @@ def build_app(mcp_url: str) -> Starlette:
     return Starlette(
         routes=[
             Route("/health", _health),
+            Route("/companies/search", _company_search),
             Route("/companies/{name}/posts", _company_posts),
             Route("/companies/{name}/employees", _company_employees),
         ],
@@ -360,6 +395,16 @@ def _selftest() -> None:
     duplicated = parsed["employees"] + parsed["employees"]
     deduped = _dedupe_employees(duplicated)
     assert deduped == parsed["employees"], deduped
+
+    search_refs = [
+        {"kind": "company", "url": "/company/anthropicresearch/", "text": "Anthropic"},
+        {"kind": "company", "url": "/company/anthropicresearch/", "text": "Anthropic"},
+        {"kind": "person", "url": "/in/someone/", "text": "Someone"},
+    ]
+    companies = _parse_company_search(search_refs)
+    assert companies == [
+        {"name": "Anthropic", "url": "https://www.linkedin.com/company/anthropicresearch/"}
+    ], companies
 
     print("selftest OK")
 
