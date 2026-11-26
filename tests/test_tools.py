@@ -323,6 +323,15 @@ _A_VALID_CALL = [
     ),
     ("feed", "get_feed", {}),
     ("post", "search_posts", {"keywords": "python"}),
+    (
+        "post",
+        "comment_on_post",
+        {
+            "post_url": "https://www.linkedin.com/feed/update/urn:li:activity:123/",
+            "comment_text": "Great insight!",
+            "confirm_post": False,
+        },
+    ),
 ]
 
 
