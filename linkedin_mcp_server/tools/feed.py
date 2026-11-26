@@ -1,5 +1,5 @@
 """
-LinkedIn feed scraping tool.
+LinkedIn feed reading tool.
 
 Fetches posts from the authenticated user's LinkedIn home feed using
 innerText extraction. Scrolls until the requested number of post
@@ -15,11 +15,10 @@ from fastmcp import Context, FastMCP
 from pydantic import Field
 
 from linkedin_mcp_server.config.schema import DEFAULT_TOOL_TIMEOUT_SECONDS
-from linkedin_mcp_server.core.exceptions import AuthenticationError
-from linkedin_mcp_server.dependencies import get_ready_extractor, handle_auth_error
-from linkedin_mcp_server.error_handler import raise_tool_error
-from linkedin_mcp_server.scraping.extractor import _RATE_LIMITED_MSG
-from linkedin_mcp_server.scraping.link_metadata import Reference
+from linkedin_mcp_server.dependencies import get_ready_extractor, tool_errors
+from linkedin_mcp_server.linkedin.contracts import RATE_LIMITED_SECTION_TEXT
+from linkedin_mcp_server.linkedin.contracts import rate_limited_section_error
+from linkedin_mcp_server.linkedin.link_metadata import Reference
 
 logger = logging.getLogger(__name__)
 
@@ -33,13 +32,13 @@ def register_feed_tools(
         timeout=tool_timeout,
         title="Get Feed",
         annotations={"readOnlyHint": True, "openWorldHint": True},
-        tags={"feed", "scraping"},
-        exclude_args=["extractor"],
+        tags={"feed"},
     )
+    @tool_errors
     async def get_feed(
         ctx: Context,
         num_posts: Annotated[int, Field(ge=1, le=50)] = 10,
-        extractor: Any | None = None,
+        max_scrolls: Annotated[int, Field(ge=1, le=12)] | None = None,
     ) -> dict[str, Any]:
         """
         Get posts from the authenticated user's LinkedIn feed.
@@ -49,6 +48,10 @@ def register_feed_tools(
             num_posts: Number of posts to fetch (1-50, default 10).
                        Posts are loaded in batches of ~5 as the page scrolls,
                        so the actual count may slightly exceed the target.
+            max_scrolls: Maximum feed scrolls before returning what has loaded
+                (1-12). Default (None) uses 12. Each scroll can wait up to
+                ~12 s for a new batch, so a lower value returns sooner with
+                fewer posts.
 
         Returns:
             Dict with url, sections (name -> raw text), and optional keys:
@@ -56,7 +59,9 @@ def register_feed_tools(
               entries. URLs are relative paths and may carry either
               ``/feed/update/<urn>/`` (DOM-anchor-derived) or
               ``/posts/<slug>`` (SDUI-derived) shape — both are valid
-              LinkedIn permalinks.
+              LinkedIn permalinks. An entry paired with a rendered post
+              carries that post's URN as ``value`` and may carry ``text``
+              (an excerpt of the post).
             - section_errors: present when the feed is rate-limited or
               extraction fails.
 
@@ -64,107 +69,37 @@ def register_feed_tools(
             is reachable via its permalink in references["feed"]. The LLM
             should parse sections["feed"] for post bodies.
         """
-        try:
-            extractor = extractor or await get_ready_extractor(
-                ctx, tool_name="get_feed"
-            )
-            logger.info("Scraping feed (num_posts=%d)", num_posts)
+        extractor = await get_ready_extractor(ctx, tool_name="get_feed")
+        logger.info(
+            "Reading feed (num_posts=%d, max_scrolls=%s)", num_posts, max_scrolls
+        )
 
-            await ctx.report_progress(
-                progress=0, total=100, message="Starting feed scrape"
-            )
+        await ctx.report_progress(
+            progress=0, total=100, message="Reading the home feed"
+        )
 
-            extracted = await extractor.extract_feed(num_posts=num_posts)
+        extracted = await extractor.extract_feed(
+            num_posts=num_posts, max_scrolls=max_scrolls
+        )
 
-            url = "https://www.linkedin.com/feed/"
-            sections: dict[str, str] = {}
-            references: dict[str, list[Reference]] = {}
-            section_errors: dict[str, dict[str, Any]] = {}
-            if extracted.text and extracted.text != _RATE_LIMITED_MSG:
-                sections["feed"] = extracted.text
-                if extracted.references:
-                    references["feed"] = extracted.references
-            elif extracted.text == _RATE_LIMITED_MSG:
-                section_errors["feed"] = {
-                    "error_type": "rate_limit",
-                    "error_message": extracted.text,
-                }
-            elif extracted.error:
-                section_errors["feed"] = extracted.error
+        url = "https://www.linkedin.com/feed/"
+        sections: dict[str, str] = {}
+        references: dict[str, list[Reference]] = {}
+        section_errors: dict[str, dict[str, Any]] = {}
+        if extracted.text and extracted.text != RATE_LIMITED_SECTION_TEXT:
+            sections["feed"] = extracted.text
+            if extracted.references:
+                references["feed"] = extracted.references
+        elif extracted.text == RATE_LIMITED_SECTION_TEXT:
+            section_errors["feed"] = rate_limited_section_error()
+        elif extracted.error:
+            section_errors["feed"] = extracted.error
 
-            await ctx.report_progress(progress=100, total=100, message="Complete")
+        await ctx.report_progress(progress=100, total=100, message="Complete")
 
-            result: dict[str, Any] = {"url": url, "sections": sections}
-            if references:
-                result["references"] = references
-            if section_errors:
-                result["section_errors"] = section_errors
-            return result
-
-        except AuthenticationError as e:
-            try:
-                await handle_auth_error(e, ctx)
-            except Exception as relogin_exc:
-                raise_tool_error(relogin_exc, "get_feed")
-        except Exception as e:
-            raise_tool_error(e, "get_feed")
-
-    @mcp.tool(
-        timeout=tool_timeout,
-        title="Comment on Post",
-        annotations={"destructiveHint": True, "openWorldHint": True},
-        tags={"feed", "actions"},
-        exclude_args=["extractor"],
-    )
-    async def comment_on_post(
-        post_url: str,
-        comment_text: str,
-        confirm_post: bool,
-        ctx: Context,
-        extractor: Any | None = None,
-    ) -> dict[str, Any]:
-        """
-        Comment on a LinkedIn post.
-
-        This is a write operation when confirm_post is True. With confirm_post
-        False it opens the comment editor as a dry run and returns
-        confirmation_required without typing.
-
-        Args:
-            post_url: Post permalink (https://www.linkedin.com/feed/update/urn:li:activity:.../
-                or https://www.linkedin.com/posts/<slug>/), an activity URN
-                (urn:li:activity:<id>), or a bare activity id. Get permalinks
-                from get_feed or get_company_posts references.
-            comment_text: The comment text to post.
-            confirm_post: Must be True to submit the comment.
-
-        Returns:
-            Dict with url, status, message, and posted.
-        """
-        try:
-            extractor = extractor or await get_ready_extractor(
-                ctx, tool_name="comment_on_post"
-            )
-            logger.info(
-                "Commenting on post %s (confirm_post=%s)", post_url, confirm_post
-            )
-
-            await ctx.report_progress(
-                progress=0, total=100, message="Commenting on post"
-            )
-
-            result = await extractor.comment_on_post(
-                post_url, comment_text, confirm_post=confirm_post
-            )
-
-            await ctx.report_progress(progress=100, total=100, message="Complete")
-
-            return result
-
-        except AuthenticationError as e:
-            try:
-                await handle_auth_error(e, ctx)
-            except Exception as relogin_exc:
-                raise_tool_error(relogin_exc, "comment_on_post")
-        except Exception as e:
-            raise_tool_error(e, "comment_on_post")  # NoReturn
+        result: dict[str, Any] = {"url": url, "sections": sections}
+        if references:
+            result["references"] = references
+        if section_errors:
+            result["section_errors"] = section_errors
+        return result
