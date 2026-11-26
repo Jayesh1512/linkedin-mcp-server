@@ -36,6 +36,7 @@ def _make_mock_extractor(scrape_result: dict) -> MagicMock:
     mock.get_conversation = AsyncMock(return_value=scrape_result)
     mock.search_conversations = AsyncMock(return_value=scrape_result)
     mock.send_message = AsyncMock(return_value=scrape_result)
+    mock.comment_on_post = AsyncMock(return_value=scrape_result)
     mock.get_my_profile = AsyncMock(return_value=scrape_result)
     mock.search_companies = AsyncMock(return_value=scrape_result)
     mock.get_company_employees = AsyncMock(return_value=scrape_result)
@@ -1233,6 +1234,60 @@ class TestFeedTools:
         with pytest.raises(ValidationError, match="num_posts"):
             await mcp.call_tool("get_feed", {"num_posts": 51})
 
+    async def test_comment_on_post_success(self, mock_context):
+        expected = {
+            "url": "https://www.linkedin.com/feed/update/urn:li:activity:123/",
+            "status": "posted",
+            "message": "Comment posted.",
+            "posted": True,
+        }
+        mock_extractor = _make_mock_extractor(expected)
+
+        from linkedin_mcp_server.tools.feed import register_feed_tools
+
+        mcp = FastMCP("test")
+        register_feed_tools(mcp)
+
+        tool_fn = await get_tool_fn(mcp, "comment_on_post")
+        result = await tool_fn(
+            "https://www.linkedin.com/feed/update/urn:li:activity:123/",
+            "Great insight!",
+            True,
+            mock_context,
+            extractor=mock_extractor,
+        )
+
+        assert result["status"] == "posted"
+        assert result["posted"] is True
+        mock_extractor.comment_on_post.assert_awaited_once_with(
+            "https://www.linkedin.com/feed/update/urn:li:activity:123/",
+            "Great insight!",
+            confirm_post=True,
+        )
+
+    async def test_comment_on_post_error(self, mock_context):
+        from fastmcp.exceptions import ToolError
+
+        from linkedin_mcp_server.exceptions import SessionExpiredError
+
+        mock_extractor = MagicMock()
+        mock_extractor.comment_on_post = AsyncMock(side_effect=SessionExpiredError())
+
+        from linkedin_mcp_server.tools.feed import register_feed_tools
+
+        mcp = FastMCP("test")
+        register_feed_tools(mcp)
+
+        tool_fn = await get_tool_fn(mcp, "comment_on_post")
+        with pytest.raises(ToolError, match="Session expired"):
+            await tool_fn(
+                "https://www.linkedin.com/feed/update/urn:li:activity:123/",
+                "Great insight!",
+                True,
+                mock_context,
+                extractor=mock_extractor,
+            )
+
 
 class TestToolTimeouts:
     async def test_all_tools_have_global_timeout(self):
@@ -1257,6 +1312,7 @@ class TestToolTimeouts:
             "get_conversation",
             "search_conversations",
             "send_message",
+            "comment_on_post",
             "get_feed",
             "close_session",
         )
@@ -1291,6 +1347,7 @@ class TestToolTimeouts:
             "get_conversation",
             "search_conversations",
             "send_message",
+            "comment_on_post",
             "get_feed",
             "close_session",
         )

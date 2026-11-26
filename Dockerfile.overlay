@@ -1,0 +1,6 @@
+# Overlay: fork source (with comment_on_post) on top of the era-matching
+# upstream runtime image 4.17.0, whose FastMCP still supports `exclude_args`
+# and whose lockfile matches this fork. The copied package on /app takes
+# precedence over the wheel inside the venv.
+FROM stickerdaniel/linkedin-mcp-server:4.17.0
+COPY linkedin_mcp_server /app/linkedin_mcp_server

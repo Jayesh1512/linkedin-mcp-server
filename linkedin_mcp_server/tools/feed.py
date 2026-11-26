@@ -108,3 +108,63 @@ def register_feed_tools(
                 raise_tool_error(relogin_exc, "get_feed")
         except Exception as e:
             raise_tool_error(e, "get_feed")
+
+    @mcp.tool(
+        timeout=tool_timeout,
+        title="Comment on Post",
+        annotations={"destructiveHint": True, "openWorldHint": True},
+        tags={"feed", "actions"},
+        exclude_args=["extractor"],
+    )
+    async def comment_on_post(
+        post_url: str,
+        comment_text: str,
+        confirm_post: bool,
+        ctx: Context,
+        extractor: Any | None = None,
+    ) -> dict[str, Any]:
+        """
+        Comment on a LinkedIn post.
+
+        This is a write operation when confirm_post is True. With confirm_post
+        False it opens the comment editor as a dry run and returns
+        confirmation_required without typing.
+
+        Args:
+            post_url: Post permalink (https://www.linkedin.com/feed/update/urn:li:activity:.../
+                or https://www.linkedin.com/posts/<slug>/), an activity URN
+                (urn:li:activity:<id>), or a bare activity id. Get permalinks
+                from get_feed or get_company_posts references.
+            comment_text: The comment text to post.
+            confirm_post: Must be True to submit the comment.
+
+        Returns:
+            Dict with url, status, message, and posted.
+        """
+        try:
+            extractor = extractor or await get_ready_extractor(
+                ctx, tool_name="comment_on_post"
+            )
+            logger.info(
+                "Commenting on post %s (confirm_post=%s)", post_url, confirm_post
+            )
+
+            await ctx.report_progress(
+                progress=0, total=100, message="Commenting on post"
+            )
+
+            result = await extractor.comment_on_post(
+                post_url, comment_text, confirm_post=confirm_post
+            )
+
+            await ctx.report_progress(progress=100, total=100, message="Complete")
+
+            return result
+
+        except AuthenticationError as e:
+            try:
+                await handle_auth_error(e, ctx)
+            except Exception as relogin_exc:
+                raise_tool_error(relogin_exc, "comment_on_post")
+        except Exception as e:
+            raise_tool_error(e, "comment_on_post")  # NoReturn
