@@ -7,6 +7,7 @@ but nothing is typed, and the caller gets ``confirmation_required``.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from typing import Any
@@ -113,37 +114,58 @@ class PostCommenter:
         # patchright quirk (as in MessageSender): actionability checks block
         # .click(), so click via evaluate() on the element reference. Selectors
         # use only role + aria-label, not layout class names.
-        opened = await self._page.evaluate(
-            """() => {
-                const visible = b => !b.disabled &&
-                    (b.offsetWidth || b.offsetHeight || b.getClientRects().length);
-                const target = Array.from(document.querySelectorAll(
-                    'button[aria-label*="Comment"], button[aria-label*="comment"]'
-                )).find(visible);
-                if (!target) return false;
-                target.click();
-                return true;
-            }"""
-        )
-        if not opened:
+        #
+        # The editor mounts a moment after the click (React render), so wait
+        # for it instead of probing the DOM immediately. One retry click.
+        _CLICK_COMMENT_JS = """() => {
+            const visible = b => !b.disabled &&
+                (b.offsetWidth || b.offsetHeight || b.getClientRects().length);
+            const target = Array.from(document.querySelectorAll(
+                'button[aria-label*="Comment"], button[aria-label*="comment"]'
+            )).find(visible);
+            if (!target) return false;
+            target.click();
+            return true;
+        }"""
+        _EDITOR_SELECTOR = 'div[role="textbox"][contenteditable="true"]'
+        editor_open = False
+        for attempt in range(2):
+            opened = await self._page.evaluate(_CLICK_COMMENT_JS)
+            if not opened:
+                return comment_action_result(
+                    self._page.url,
+                    "comment_box_unavailable",
+                    "LinkedIn did not expose a Comment action for this post. "
+                    "The post may be closed for comments.",
+                )
+            try:
+                await self._page.wait_for_selector(
+                    _EDITOR_SELECTOR, state="attached", timeout=8000
+                )
+                editor_open = True
+                break
+            except PlaywrightTimeoutError:
+                logger.debug(
+                    "Comment editor not in DOM after click (attempt %d)",
+                    attempt + 1,
+                )
+        if not editor_open:
             return comment_action_result(
                 self._page.url,
-                "comment_box_unavailable",
-                "LinkedIn did not expose a Comment action for this post. "
-                "The post may be closed for comments.",
+                "editor_focus_failed",
+                "Comment editor did not open after clicking Comment.",
             )
 
         # Focus the comment editor: a contenteditable textbox. On a single-post
         # view it is the only role="textbox" on the page.
         focused = await self._page.evaluate(
-            """() => {
-                const el = document.querySelector(
-                    'div[role="textbox"][contenteditable="true"]'
-                );
+            """selector => {
+                const el = document.querySelector(selector);
                 if (!el) return false;
                 el.focus();
                 return true;
-            }"""
+            }""",
+            _EDITOR_SELECTOR,
         )
         if not focused:
             return comment_action_result(
@@ -161,47 +183,123 @@ class PostCommenter:
 
         # Same typing strategy as MessageSender: focus via evaluate() and type
         # via page.keyboard.type() so React sees real key events and enables
-        # the Post button.
+        # the Post button. Clear any stale draft first, so a retried run after
+        # a partial failure cannot post the text twice.
         await self._session.delay(0.1)
+        await self._page.keyboard.press("ControlOrMeta+a")
+        await self._page.keyboard.press("Backspace")
         await self._page.keyboard.type(comment_text, delay=15)
         await self._session.delay(0.3)
         await self._session.delay(1.0)  # allow React to process keyboard input
 
-        # Submit via JS click on any visible enabled submit/Post button inside
-        # the comment editor container; fall back to a page-wide lookup with a
-        # visible-text match as the last resort.
-        submitted = await self._page.evaluate(
+        # Find the submit button that belongs to THIS comment box. Walk up
+        # from the editor through its ancestors and rank every button found
+        # there. This keeps the page-wide "Comment" toggle in the social
+        # activity bar — which opens, not submits, the editor — out of the
+        # result unless no real submit candidate exists. Selectors use role,
+        # aria-label and visible text, not layout class names.
+        probe = await self._page.evaluate(
             """() => {
                 const visible = b => !b.disabled &&
                     (b.offsetWidth || b.offsetHeight || b.getClientRects().length);
-                const looksSubmit = b =>
-                    b.type === 'submit' ||
-                    (b.getAttribute('aria-label') || '').toLowerCase().includes('post') ||
-                    ['post', 'comment'].includes((b.innerText || '').trim().toLowerCase());
                 const editor = document.querySelector(
                     'div[role="textbox"][contenteditable="true"]'
                 );
-                const scopes = [];
-                if (editor) {
-                    const container = editor.closest('form')
-                        || editor.closest('section')
-                        || editor.parentElement?.parentElement;
-                    if (container) scopes.push(container);
+                if (!editor) return { ok: false, reason: 'editor_gone', buttons: [] };
+                const label = b =>
+                    (b.getAttribute('aria-label') || '').trim().toLowerCase();
+                const text = b => (b.innerText || '').trim().toLowerCase();
+                const score = b => {
+                    if ((b.getAttribute('type') || '').toLowerCase() === 'submit')
+                        return 0;
+                    if (['post', 'post comment'].includes(label(b))) return 1;
+                    if (['post', 'comment'].includes(text(b))) return 2;
+                    return 99;
+                };
+                const containers = [];
+                if (editor.closest('form')) containers.push(editor.closest('form'));
+                let node = editor;
+                for (let up = 0; node && up < 6; up++, node = node.parentElement) {
+                    if (node.querySelectorAll('button').length &&
+                        !containers.includes(node)) {
+                        containers.push(node);
+                    }
                 }
-                scopes.push(document);
-                for (const scope of scopes) {
-                    const btn = Array.from(scope.querySelectorAll('button'))
-                        .filter(visible).find(looksSubmit);
-                    if (btn) { btn.click(); return true; }
+                const candidates = [];
+                for (const scope of containers) {
+                    for (const b of scope.querySelectorAll('button')) {
+                        if (!candidates.includes(b)) candidates.push(b);
+                    }
                 }
-                return false;
+                const snapshot = buttons => buttons.map(b => ({
+                    label: b.getAttribute('aria-label'),
+                    type: b.getAttribute('type'),
+                    text: (b.innerText || '').slice(0, 40),
+                    disabled: b.disabled,
+                }));
+                const visibleRanked = candidates.filter(visible)
+                    .sort((a, b) => score(a) - score(b));
+                const btn = visibleRanked.find(b => score(b) < 99);
+                if (!btn) {
+                    return {
+                        ok: false,
+                        reason: 'no_submit_candidate',
+                        buttons: snapshot(candidates),
+                    };
+                }
+                btn.setAttribute('data-mcp-comment-submit', '1');
+                return { ok: true };
             }"""
         )
+        submitted = False
+        if probe.get("ok"):
+            # Press the button with trusted pointer events through CDP.
+            # LinkedIn's submit handler does not act on a synthetic JS click,
+            # which is why earlier runs left the comment typed but unposted.
+            btn_loc = self._page.locator('button[data-mcp-comment-submit="1"]')
+            box = await btn_loc.bounding_box()
+            if box:
+                await self._page.mouse.move(
+                    box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+                )
+                await self._page.mouse.down()
+                await self._page.mouse.up()
+                submitted = True
+            else:
+                submitted = await self._page.evaluate(
+                    """() => {
+                        const btn = document.querySelector(
+                            'button[data-mcp-comment-submit="1"]'
+                        );
+                        if (!btn) return false;
+                        btn.dispatchEvent(new MouseEvent('pointerdown',
+                            {bubbles: true}));
+                        btn.dispatchEvent(new MouseEvent('mousedown',
+                            {bubbles: true}));
+                        btn.dispatchEvent(new MouseEvent('pointerup',
+                            {bubbles: true}));
+                        btn.dispatchEvent(new MouseEvent('mouseup',
+                            {bubbles: true}));
+                        btn.click();
+                        return true;
+                    }"""
+                )
+            await self._page.evaluate(
+                """() => document
+                    .querySelectorAll('[data-mcp-comment-submit]')
+                    .forEach(b => b.removeAttribute('data-mcp-comment-submit'))"""
+            )
         if not submitted:
+            detail = ""
+            if probe.get("buttons"):
+                detail = " Candidate buttons: " + json.dumps(probe["buttons"])
+            elif probe.get("reason"):
+                detail = f" Reason: {probe['reason']}."
             return comment_action_result(
                 self._page.url,
                 "post_unavailable",
-                "LinkedIn did not expose an enabled Post button for the comment.",
+                "LinkedIn did not expose an enabled Post button for the comment."
+                + detail,
             )
 
         # Success signal: LinkedIn clears the editor and renders the comment in
@@ -221,15 +319,27 @@ class PostCommenter:
                     return editorText === '' && bodyText.includes(normalize(expected));
                 }""",
                 arg={"expected": comment_text},
+                timeout=15000,
             )
         except PlaywrightTimeoutError:
             confirmed = False
 
         if not confirmed:
+            editor_state = await self._page.evaluate(
+                """() => {
+                    const editor = document.querySelector(
+                        'div[role="textbox"][contenteditable="true"]'
+                    );
+                    return editor
+                        ? editor.innerText.slice(0, 120)
+                        : '<editor gone>';
+                }"""
+            )
             return comment_action_result(
                 self._page.url,
                 "post_unconfirmed",
-                "LinkedIn did not confirm that the comment was posted.",
+                "LinkedIn did not confirm that the comment was posted. "
+                f"Editor content after submit: {editor_state!r}",
             )
 
         return comment_action_result(
