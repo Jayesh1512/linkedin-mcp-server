@@ -192,115 +192,222 @@ class PostCommenter:
         await self._session.delay(0.3)
         await self._session.delay(1.0)  # allow React to process keyboard input
 
-        # Find the submit button that belongs to THIS comment box. Walk up
-        # from the editor through its ancestors and rank every button found
-        # there. This keeps the page-wide "Comment" toggle in the social
-        # activity bar — which opens, not submits, the editor — out of the
-        # result unless no real submit candidate exists. Selectors use role,
-        # aria-label and visible text, not layout class names.
-        probe = await self._page.evaluate(
-            """() => {
-                const visible = b => !b.disabled &&
-                    (b.offsetWidth || b.offsetHeight || b.getClientRects().length);
-                const editor = document.querySelector(
-                    'div[role="textbox"][contenteditable="true"]'
-                );
-                if (!editor) return { ok: false, reason: 'editor_gone', buttons: [] };
-                const label = b =>
-                    (b.getAttribute('aria-label') || '').trim().toLowerCase();
-                const text = b => (b.innerText || '').trim().toLowerCase();
-                const score = b => {
-                    if ((b.getAttribute('type') || '').toLowerCase() === 'submit')
-                        return 0;
-                    if (['post', 'post comment'].includes(label(b))) return 1;
-                    if (['post', 'comment'].includes(text(b))) return 2;
-                    return 99;
-                };
-                const containers = [];
-                if (editor.closest('form')) containers.push(editor.closest('form'));
-                let node = editor;
-                for (let up = 0; node && up < 6; up++, node = node.parentElement) {
-                    if (node.querySelectorAll('button').length &&
-                        !containers.includes(node)) {
-                        containers.push(node);
+        # Find and pin the submit button that belongs to THIS comment box, and
+        # wait until the same pre-click contract the message sender proves out
+        # holds: the editor keeps focus, its content matches the text, and the
+        # button is enabled. LinkedIn renders parts of the comment box inside
+        # open shadow roots, so the search walks ancestors AND shadow roots.
+        # Selectors use role, aria-label and visible text, not layout classes.
+        _PIN_SUBMIT_JS = """({ expected }) => {
+            const normalize = v => (v || '').replace(/\\s+/g, ' ').trim();
+            const editor = document.querySelector(
+                'div[role="textbox"][contenteditable="true"]'
+            );
+            if (!editor) return false;
+            const collect = (root, out, depth) => {
+                if (depth > 12) return;
+                for (const el of root.querySelectorAll('*')) {
+                    if (el.tagName === 'BUTTON' ||
+                        (el.getAttribute && el.getAttribute('role') === 'button')) {
+                        out.push(el);
                     }
+                    if (el.shadowRoot) collect(el.shadowRoot, out, depth + 1);
                 }
-                const candidates = [];
-                for (const scope of containers) {
-                    for (const b of scope.querySelectorAll('button')) {
-                        if (!candidates.includes(b)) candidates.push(b);
-                    }
-                }
-                const snapshot = buttons => buttons.map(b => ({
-                    label: b.getAttribute('aria-label'),
-                    type: b.getAttribute('type'),
-                    text: (b.innerText || '').slice(0, 40),
-                    disabled: b.disabled,
-                }));
-                const visibleRanked = candidates.filter(visible)
-                    .sort((a, b) => score(a) - score(b));
-                const btn = visibleRanked.find(b => score(b) < 99);
-                if (!btn) {
-                    return {
-                        ok: false,
-                        reason: 'no_submit_candidate',
-                        buttons: snapshot(candidates),
-                    };
-                }
-                btn.setAttribute('data-mcp-comment-submit', '1');
-                return { ok: true };
-            }"""
-        )
-        submitted = False
-        if probe.get("ok"):
-            # Press the button with trusted pointer events through CDP.
-            # LinkedIn's submit handler does not act on a synthetic JS click,
-            # which is why earlier runs left the comment typed but unposted.
-            btn_loc = self._page.locator('button[data-mcp-comment-submit="1"]')
-            box = await btn_loc.bounding_box()
-            if box:
-                await self._page.mouse.move(
-                    box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
-                )
-                await self._page.mouse.down()
-                await self._page.mouse.up()
-                submitted = True
-            else:
-                submitted = await self._page.evaluate(
-                    """() => {
-                        const btn = document.querySelector(
-                            'button[data-mcp-comment-submit="1"]'
-                        );
-                        if (!btn) return false;
-                        btn.dispatchEvent(new MouseEvent('pointerdown',
-                            {bubbles: true}));
-                        btn.dispatchEvent(new MouseEvent('mousedown',
-                            {bubbles: true}));
-                        btn.dispatchEvent(new MouseEvent('pointerup',
-                            {bubbles: true}));
-                        btn.dispatchEvent(new MouseEvent('mouseup',
-                            {bubbles: true}));
-                        btn.click();
-                        return true;
-                    }"""
-                )
-            await self._page.evaluate(
-                """() => document
-                    .querySelectorAll('[data-mcp-comment-submit]')
-                    .forEach(b => b.removeAttribute('data-mcp-comment-submit'))"""
+            };
+            const label = b =>
+                ((b.getAttribute && b.getAttribute('aria-label')) || '')
+                    .trim().toLowerCase();
+            const text = b => ((b.innerText !== undefined
+                ? b.innerText : (b.textContent || '')) || '').trim().toLowerCase();
+            const score = b => {
+                const l = label(b), t = text(b);
+                if (['post', 'post comment', 'comment'].includes(l)) return 0;
+                if (['post', 'comment'].includes(t)) return 1;
+                if (l.startsWith('post') || l.startsWith('comment')) return 2;
+                if (t.startsWith('post') || t.startsWith('comment')) return 3;
+                return 99;
+            };
+            const disabled = b => !!(b.disabled ||
+                (b.getAttribute('aria-disabled') || '').toLowerCase() === 'true');
+            const visible = b => !!(b.offsetWidth || b.offsetHeight ||
+                b.getClientRects().length);
+            const containers = [];
+            if (editor.closest('form')) containers.push(editor.closest('form'));
+            let node = editor;
+            for (let up = 0; node && up < 10; up++, node = node.parentElement) {
+                containers.push(node);
+            }
+            const found = [];
+            for (const c of containers) collect(c, found, 0);
+            const uniq = [...new Set(found)];
+            const classes = b => {
+                const cn = b.className;
+                const value = cn && cn.baseVal !== undefined ? cn.baseVal : cn;
+                return (value || '').toString().slice(0, 80);
+            };
+            window.__mcpCommentButtons = uniq.slice(0, 25).map(b => ({
+                tag: b.tagName,
+                label: b.getAttribute ? b.getAttribute('aria-label') : null,
+                type: b.getAttribute ? b.getAttribute('type') : null,
+                text: text(b).slice(0, 40),
+                disabled: disabled(b),
+                cls: classes(b),
+            }));
+            const ranked = uniq.filter(b => visible(b) && score(b) < 99)
+                .sort((a, b) => score(a) - score(b));
+            if (!ranked.length) return false;
+            const btn = ranked.find(b => !disabled(b));
+            if (!btn) return false;
+            if (normalize(editor.innerText) !== normalize(expected)) return false;
+            if (document.activeElement !== editor) editor.focus();
+            if (document.activeElement !== editor) return false;
+            return true;
+        }"""
+        try:
+            await self._page.wait_for_function(
+                _PIN_SUBMIT_JS,
+                arg={"expected": comment_text},
+                timeout=10000,
             )
-        if not submitted:
-            detail = ""
-            if probe.get("buttons"):
-                detail = " Candidate buttons: " + json.dumps(probe["buttons"])
-            elif probe.get("reason"):
-                detail = f" Reason: {probe['reason']}."
+        except PlaywrightTimeoutError:
+            state = await self._page.evaluate(
+                "() => window.__mcpCommentButtons || []"
+            )
             return comment_action_result(
                 self._page.url,
                 "post_unavailable",
-                "LinkedIn did not expose an enabled Post button for the comment."
-                + detail,
+                "No active submit button for the comment within 10s. "
+                "Candidate buttons: " + json.dumps(state),
             )
+
+        # Submit attempts. LinkedIn re-renders the submit button when the
+        # comment content changes (componentkey remounts), and the button can
+        # sit below the visible viewport, where pointer events hit nothing and
+        # elementFromPoint returns null. So every attempt re-finds the CURRENT
+        # button node, scrolls it into view, and presses it: a synthetic click
+        # first — the mechanism the message sender proves out — then trusted
+        # pointer events at fresh coordinates.
+        _SUBMIT_ONCE_JS = """(synthetic) => {
+            const findBtn = () => {
+                const editor = document.querySelector(
+                    'div[role="textbox"][contenteditable="true"]');
+                if (!editor) return null;
+                const collect = (root, out, depth) => {
+                    if (depth > 12) return;
+                    for (const el of root.querySelectorAll('*')) {
+                        if (el.tagName === 'BUTTON') out.push(el);
+                        if (el.shadowRoot) collect(el.shadowRoot, out, depth + 1);
+                    }
+                };
+                const found = [];
+                let node = editor;
+                for (let up = 0; node && up < 10; up++, node = node.parentElement) {
+                    collect(node, found, 0);
+                }
+                const text = b => ((b.innerText || '') || '').trim().toLowerCase();
+                const disabled = b => !!(b.disabled ||
+                    (b.getAttribute('aria-disabled') || '').toLowerCase() === 'true');
+                const visible = b => !!(b.offsetWidth || b.offsetHeight ||
+                    b.getClientRects().length);
+                const cands = [...new Set(found)].filter(b =>
+                    visible(b) && !disabled(b) &&
+                    ['post', 'comment'].includes(text(b)));
+                return cands[0] || null;
+            };
+            const btn = findBtn();
+            if (!btn) return { found: false };
+            btn.scrollIntoView({ block: 'center' });
+            if (synthetic) {
+                btn.click();
+                return { found: true, mode: 'synthetic' };
+            }
+            const r = btn.getBoundingClientRect();
+            return { found: true, mode: 'mouse',
+                     x: r.x + r.width / 2, y: r.y + r.height / 2 };
+        }"""
+        _CLEARED_JS = """() => {
+            const editor = document.querySelector(
+                'div[role="textbox"][contenteditable="true"]');
+            return !editor ||
+                (editor.innerText || '').replace(/\\s+/g, ' ').trim() === '';
+        }"""
+        submitted = False
+        attempts_used = 0
+        for attempt in range(3):
+            attempts_used = attempt + 1
+            info = await self._page.evaluate(_SUBMIT_ONCE_JS, attempt == 0)
+            if not info or not info.get("found"):
+                return comment_action_result(
+                    self._page.url,
+                    "post_unavailable",
+                    "LinkedIn did not expose an enabled Post button for the comment.",
+                )
+            if info.get("mode") == "mouse":
+                await self._page.mouse.click(info["x"], info["y"])
+            try:
+                await self._page.wait_for_function(_CLEARED_JS, timeout=6000)
+                submitted = True
+                break
+            except PlaywrightTimeoutError:
+                continue
+        self._last_submit_diag = {"attempts_used": attempts_used,
+                                  "submitted": submitted}
+        # Deep dump at failure time: the live submit button's HTML, React
+        # props, what actually sits at its coordinates, and the editor's
+        # ProseMirror structure.
+        self._last_submit_dump = await self._page.evaluate(
+            """() => {
+                const findBtn = () => {
+                    const editor = document.querySelector(
+                        'div[role="textbox"][contenteditable="true"]');
+                    if (!editor) return null;
+                    const collect = (root, out, depth) => {
+                        if (depth > 12) return;
+                        for (const el of root.querySelectorAll('*')) {
+                            if (el.tagName === 'BUTTON') out.push(el);
+                            if (el.shadowRoot)
+                                collect(el.shadowRoot, out, depth + 1);
+                        }
+                    };
+                    const found = [];
+                    let node = editor;
+                    for (let up = 0; node && up < 10;
+                         up++, node = node.parentElement) collect(node, found, 0);
+                    const text = b =>
+                        ((b.innerText || '') || '').trim().toLowerCase();
+                    const cands = [...new Set(found)]
+                        .filter(b => ['post', 'comment'].includes(text(b)));
+                    return cands[0] || null;
+                };
+                const btn = findBtn();
+                if (!btn) return { buttonPresent: false };
+                const r = btn.getBoundingClientRect();
+                const at = document.elementFromPoint(
+                    r.x + r.width / 2, r.y + r.height / 2);
+                const propsKey = Object.keys(btn)
+                    .find(k => k.startsWith('__reactProps$'));
+                const props = propsKey ? btn[propsKey] : null;
+                const editor = document.querySelector(
+                    'div[role="textbox"][contenteditable="true"]');
+                return {
+                    buttonPresent: true,
+                    outerHtml: btn.outerHTML.slice(0, 800),
+                    rect: { x: r.x, y: r.y, w: r.width, h: r.height },
+                    clickTarget: at ? at.tagName : null,
+                    clickIsSelf: at === btn || !!(at && btn.contains(at)),
+                    hasOnClick: !!(props && typeof props.onClick === 'function'),
+                    reactPropKeys: props ? Object.keys(props) : null,
+                    disabled: !!(btn.disabled ||
+                        (btn.getAttribute('aria-disabled') || '').toLowerCase()
+                            === 'true'),
+                    editorHtml: editor ? editor.innerHTML.slice(0, 1000) : null,
+                    editorCount: document.querySelectorAll(
+                        'div[role="textbox"][contenteditable="true"]').length,
+                };
+            }"""
+        )
+
+        await self._page.evaluate("() => { delete window.__mcpCommentSubmit; }")
 
         # Success signal: LinkedIn clears the editor and renders the comment in
         # the comments list. So the editor must be empty (or gone) and the
@@ -335,11 +442,19 @@ class PostCommenter:
                         : '<editor gone>';
                 }"""
             )
+            buttons = await self._page.evaluate(
+                "() => window.__mcpCommentButtons || []"
+            )
+            detail = (" Candidate buttons: " + json.dumps(buttons)
+                      + " Submit diagnostics: "
+                      + json.dumps(getattr(self, "_last_submit_diag", None))
+                      + " Submit dump: "
+                      + json.dumps(getattr(self, "_last_submit_dump", None)))
             return comment_action_result(
                 self._page.url,
                 "post_unconfirmed",
                 "LinkedIn did not confirm that the comment was posted. "
-                f"Editor content after submit: {editor_state!r}",
+                f"Editor content after submit: {editor_state!r}." + detail,
             )
 
         return comment_action_result(
@@ -347,4 +462,86 @@ class PostCommenter:
             "posted",
             "Comment posted.",
             posted=True,
+        )
+
+    async def debug_comment_dom(self) -> dict[str, Any]:
+        """Dump the live comment-box DOM for diagnosis. Read-only, no clicks."""
+        return await self._page.evaluate(
+            """() => {
+                const visible = el => !!(el.offsetWidth || el.offsetHeight ||
+                    el.getClientRects().length);
+                const describe = el => {
+                    if (!el) return null;
+                    const cn = el.className;
+                    const cls = (cn && cn.baseVal !== undefined ? cn.baseVal
+                        : cn || '').toString().slice(0, 100);
+                    const r = el.getBoundingClientRect();
+                    return {
+                        tag: el.tagName,
+                        cls,
+                        text: (el.innerText || '').slice(0, 40),
+                        label: el.getAttribute ? el.getAttribute('aria-label') : null,
+                        type: el.getAttribute ? el.getAttribute('type') : null,
+                        disabled: !!(el.disabled ||
+                            (el.getAttribute('aria-disabled') || '').toLowerCase()
+                                === 'true'),
+                        visible: visible(el),
+                        rect: { x: Math.round(r.x), y: Math.round(r.y),
+                                w: Math.round(r.width), h: Math.round(r.height) },
+                    };
+                };
+                const editors = Array.from(document.querySelectorAll(
+                    'div[role="textbox"][contenteditable="true"]'));
+                const editor = editors[0];
+                if (!editor) {
+                    return { url: location.href, editorCount: editors.length };
+                }
+                const collect = (root, out, depth) => {
+                    if (depth > 12) return;
+                    for (const el of root.querySelectorAll('*')) {
+                        if (el.tagName === 'BUTTON' ||
+                            (el.getAttribute && el.getAttribute('role') === 'button')) {
+                            out.push(el);
+                        }
+                        if (el.shadowRoot) collect(el.shadowRoot, out, depth + 1);
+                    }
+                };
+                const containers = [];
+                if (editor.closest('form')) containers.push(editor.closest('form'));
+                let node = editor;
+                for (let up = 0; node && up < 10; up++, node = node.parentElement) {
+                    containers.push(node);
+                }
+                const found = [];
+                for (const c of containers) collect(c, found, 0);
+                const uniq = [...new Set(found)];
+                const buttons = uniq.map(b => {
+                    const d = describe(b);
+                    const r = b.getBoundingClientRect();
+                    const at = document.elementFromPoint(
+                        r.x + r.width / 2, r.y + r.height / 2);
+                    return { ...d,
+                        clickTarget: at ? at.tagName +
+                            '.' + (at.className || '').toString().slice(0, 60) : null,
+                        clickIsSelf: at === b || !!(at && b.contains(at)),
+                    };
+                });
+                const chain = [];
+                let n = editor;
+                for (let up = 0; n && up < 10; up++, n = n.parentElement) {
+                    chain.push(n.tagName +
+                        '.' + (n.className || '').toString().slice(0, 60));
+                }
+                const form = editor.closest('form');
+                return {
+                    url: location.href,
+                    editorCount: editors.length,
+                    editor: describe(editor),
+                    editorFocused: document.activeElement === editor,
+                    ancestorChain: chain,
+                    formPresent: !!form,
+                    formHtml: form ? form.outerHTML.slice(0, 6000) : null,
+                    buttons,
+                };
+            }"""
         )

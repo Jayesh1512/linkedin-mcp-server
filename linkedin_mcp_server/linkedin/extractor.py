@@ -257,6 +257,10 @@ class LinkedInExtractor:
             post_url, comment_text, confirm_post=confirm_post
         )
 
+    async def debug_comment_dom(self) -> dict[str, Any]:
+        """Dump the live comment-box DOM for diagnosis. Read-only."""
+        return await self._post_commenter.debug_comment_dom()
+
     async def get_inbox(self, limit: int = 20) -> dict[str, Any]:
         """List recent conversations from the messaging inbox."""
         return await self._conversations.get_inbox(limit)

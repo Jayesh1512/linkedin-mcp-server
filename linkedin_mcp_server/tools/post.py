@@ -17,6 +17,7 @@ from pydantic import Field
 from linkedin_mcp_server.config.schema import DEFAULT_TOOL_TIMEOUT_SECONDS
 from linkedin_mcp_server.dependencies import get_ready_extractor, tool_errors
 from linkedin_mcp_server.error_handler import CodedToolError, ErrorCode
+from linkedin_mcp_server.exceptions import SessionExpiredError
 from linkedin_mcp_server.linkedin.contracts import FilterValidationError
 from linkedin_mcp_server.linkedin.search_urls import build_content_search_url
 
@@ -152,10 +153,35 @@ def register_post_tools(
 
         await ctx.report_progress(progress=0, total=100, message="Commenting on post")
 
-        result = await extractor.comment_on_post(
-            post_url, comment_text, confirm_post=confirm_post
-        )
+        try:
+            result = await extractor.comment_on_post(
+                post_url, comment_text, confirm_post=confirm_post
+            )
+        except SessionExpiredError:
+            raise  # session-refresh machinery owns this contract
+        except Exception as exc:  # surface the real failure in the tool result
+            logger.exception("comment_on_post failed")
+            return {
+                "url": post_url,
+                "status": "submit_error",
+                "message": f"comment_on_post raised: {exc!r}",
+                "posted": False,
+            }
 
         await ctx.report_progress(progress=100, total=100, message="Complete")
 
         return result
+
+    @mcp.tool(
+        timeout=tool_timeout,
+        title="Debug Comment DOM",
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        tags={"post", "debug"},
+    )
+    @tool_errors
+    async def debug_comment_dom(ctx: Context) -> dict[str, Any]:
+        """
+        Dump the live comment-box DOM for diagnosis. Read-only; no clicks.
+        """
+        extractor = await get_ready_extractor(ctx, tool_name="debug_comment_dom")
+        return await extractor.debug_comment_dom()
