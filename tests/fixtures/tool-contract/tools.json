@@ -64,6 +64,50 @@
       "fastmcp": {
         "tags": [
           "actions",
+          "post"
+        ]
+      }
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "openWorldHint": true
+    },
+    "description": "Comment on a LinkedIn post.\n\nThis is a write operation when confirm_post is True. With confirm_post\nFalse it opens the comment editor as a dry run and returns\nconfirmation_required without typing.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "comment_text": {
+          "description": "The comment text to post.",
+          "type": "string"
+        },
+        "confirm_post": {
+          "description": "Must be True to submit the comment.",
+          "type": "boolean"
+        },
+        "post_url": {
+          "description": "Post permalink (https://www.linkedin.com/feed/update/urn:li:activity:.../\nor https://www.linkedin.com/posts/<slug>/), an activity URN\n(urn:li:activity:<id>), or a bare activity id. Get permalinks\nfrom get_feed, get_company_posts, or search_posts references.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "post_url",
+        "comment_text",
+        "confirm_post"
+      ],
+      "type": "object"
+    },
+    "name": "comment_on_post",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "title": "Comment on Post"
+  },
+  {
+    "_meta": {
+      "fastmcp": {
+        "tags": [
+          "actions",
           "person"
         ]
       }
@@ -104,6 +148,32 @@
       "type": "object"
     },
     "title": "Connect With Person"
+  },
+  {
+    "_meta": {
+      "fastmcp": {
+        "tags": [
+          "debug",
+          "post"
+        ]
+      }
+    },
+    "annotations": {
+      "openWorldHint": true,
+      "readOnlyHint": true
+    },
+    "description": "Dump the live comment-box DOM for diagnosis. Read-only; no clicks.\n\nOpens nothing. Call it after a failed comment_on_post to inspect the\neditor and the candidate submit buttons on the current page.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "name": "debug_comment_dom",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "title": "Debug Comment DOM"
   },
   {
     "_meta": {
@@ -288,7 +358,7 @@
     "annotations": {
       "openWorldHint": true
     },
-    "description": "Read a specific messaging conversation.\n\nProvide either linkedin_username or thread_id to identify the conversation.\n\nWhen looked up by linkedin_username, resolution searches the messaging\ninbox for the participant's display name and click-visits every\nmatching row to capture its thread ID — LinkedIn's sidebar has no\nanchor hrefs or thread-id attributes, so this is the only available\npath. Each visit selects the row in the LinkedIn UI and may mark it\nas read. Pass thread_id directly to skip this enumeration.\n\nUsername resolution scans matching rows from a requested compose page\nfirst. Its indexable sequence ends before the first unresolved click,\nmissing matching click target, or admitted row that fails the existing\nexact display-name check. An index outside that verified prefix is\nrefused with its reason. Search is a fallback only when the inbox scan\nhas no observed matching result and no such barrier; it never\nsubstitutes a result after a stopped or gapped inbox scan. Pass a known\nthread_id to bypass username/index resolution.",
+    "description": "Read a specific messaging conversation.\n\nProvide either linkedin_username or thread_id to identify the conversation.\n\nWhen looked up by linkedin_username, resolution searches the messaging\ninbox for the participant's display name and click-visits every\nmatching row to capture its thread ID \u2014 LinkedIn's sidebar has no\nanchor hrefs or thread-id attributes, so this is the only available\npath. Each visit selects the row in the LinkedIn UI and may mark it\nas read. Pass thread_id directly to skip this enumeration.\n\nUsername resolution scans matching rows from a requested compose page\nfirst. Its indexable sequence ends before the first unresolved click,\nmissing matching click target, or admitted row that fails the existing\nexact display-name check. An index outside that verified prefix is\nrefused with its reason. Search is a fallback only when the inbox scan\nhas no observed matching result and no such barrier; it never\nsubstitutes a result after a stopped or gapped inbox scan. Pass a known\nthread_id to bypass username/index resolution.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {

@@ -62,6 +62,8 @@ def _make_mock_extractor(result: dict) -> MagicMock:
     mock.get_my_profile = AsyncMock(return_value=result)
     mock.search_companies = AsyncMock(return_value=result)
     mock.search_posts = AsyncMock(return_value=result)
+    mock.comment_on_post = AsyncMock(return_value=result)
+    mock.debug_comment_dom = AsyncMock(return_value=result)
     mock.get_company_employees = AsyncMock(return_value=result)
     mock.extract_page = AsyncMock(
         return_value=ExtractedSection(text="some text", references=[])
@@ -356,6 +358,16 @@ _A_VALID_CALL = [
     ),
     ("feed", "get_feed", {}),
     ("post", "search_posts", {"keywords": "python"}),
+    (
+        "post",
+        "comment_on_post",
+        {
+            "post_url": "urn:li:activity:12345678",
+            "comment_text": "Great post",
+            "confirm_post": False,
+        },
+    ),
+    ("post", "debug_comment_dom", {}),
 ]
 
 

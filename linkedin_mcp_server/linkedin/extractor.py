@@ -25,6 +25,7 @@ from linkedin_mcp_server.linkedin.jobs import JobReader
 from linkedin_mcp_server.linkedin.message_sender import MessageSender
 from linkedin_mcp_server.linkedin.navigation import PageNavigator
 from linkedin_mcp_server.linkedin.person import PersonReader
+from linkedin_mcp_server.linkedin.post_comment import PostCommenter
 from linkedin_mcp_server.linkedin.posts import PostSearch
 from linkedin_mcp_server.linkedin.profile_page import ProfilePageReader
 from linkedin_mcp_server.linkedin.session import PageSession
@@ -67,6 +68,7 @@ class LinkedInExtractor:
         job_pages = JobPageReader(session, navigator, content)
         self._jobs = JobReader(navigator, capture, job_pages)
         self._posts = PostSearch(session, capture)
+        self._post_commenter = PostCommenter(session, navigator)
         self._conversations = ConversationReader(
             session, navigator, content, profile_page
         )
@@ -261,6 +263,22 @@ class LinkedInExtractor:
             content_type=content_type,
             sort_by=sort_by,
         )
+
+    async def comment_on_post(
+        self,
+        post_url: str,
+        comment_text: str,
+        *,
+        confirm_post: bool,
+    ) -> dict[str, Any]:
+        """Comment on a LinkedIn post with explicit confirmation gating."""
+        return await self._post_commenter.comment_on_post(
+            post_url, comment_text, confirm_post=confirm_post
+        )
+
+    async def debug_comment_dom(self) -> dict[str, Any]:
+        """Dump the live comment-box DOM for diagnosis. Read-only."""
+        return await self._post_commenter.debug_comment_dom()
 
     async def get_inbox(self, limit: int = 20) -> dict[str, Any]:
         """List recent conversations from the messaging inbox."""
